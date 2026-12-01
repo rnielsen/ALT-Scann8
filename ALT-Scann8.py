@@ -106,6 +106,7 @@ if hw_panel_installed:
 import threading
 import queue
 import cv2
+from r8_visual import measure_r8_frame, r8_correction_stop_reason
 import re
 
 from camera_resolutions import CameraResolutions
@@ -143,8 +144,8 @@ FrameFilenamePattern = "picture-%05d.%s"
 HdrFrameFilenamePattern = "picture-%05d.%1d.%s"  # HDR frames using standard filename (2/12/2023)
 StillFrameFilenamePattern = "still-picture-%05d-%02d.jpg"
 CurrentFrame = 0  # bild in original code from Torulf
-vfd_CurrentFrame_previous = 0   # Used by VFD for automatic CapstanDiameter adjustment
 vfd_attempts_on_same_frame = 0      # Used by VFD to calculate statistics
+r8_corrections = []  # (offset in pixels, commanded steps) for the pending frame
 steps_completed = False
 steps_submitted = False
 frames_to_go_key_press_time = 0
@@ -1789,6 +1790,13 @@ def adjust_auto_fine_tune():
     auto_fine_tune_wait = 5    # wait 5 frames to see the effect of this change
 
 
+def r8_visual_measurement(img, compensate=True):
+    height = img.shape[0]
+    shift = FrameVCenterImageShift if compensate else 0
+    target = height // 2 + (round(shift * height / PreviewHeight) if PreviewHeight else shift)
+    return measure_r8_frame(img, target)
+
+
 def is_frame_centered(img, film_type ='S8', compensate=True, threshold=10, slice_width=10):
     # Make sure img is a Numpy array
     if not isinstance(img, np.ndarray):
@@ -1797,6 +1805,13 @@ def is_frame_centered(img, film_type ='S8', compensate=True, threshold=10, slice
     # Get dimensions of the binary image
     height = img.shape[0]
     width = img.shape[1]
+
+    if film_type == 'R8' and FrameDetectMode == 'VFD':
+        measurement = r8_visual_measurement(img, compensate)
+        if measurement is None:
+            return False, -1
+        offset, _ = measurement
+        return abs(offset) <= height * threshold / 100, offset
 
     # Slice only the left part of the image
     if slice_width > width:
@@ -3055,6 +3070,7 @@ def capture_loop_simulated():
 
 def start_scan():
     global win
+    global vfd_attempts_on_same_frame
     global ScanOngoing
     global CurrentScanStartFrame, CurrentScanStartTime
     global ScanStopRequested
@@ -3098,6 +3114,8 @@ def start_scan():
             logging.debug("Cannot scan negative images to DNG file. Please correct and retry.")
             return
 
+        vfd_attempts_on_same_frame = 0
+        r8_corrections.clear()
         ScanOngoing = True
         custom_spinboxes_kbd_lock(win)
         last_frame_time = time.time() + 3
@@ -3162,7 +3180,7 @@ def capture_loop():
     global disk_space_error_to_notify
     global AutoStopEnabled
     global CapstanDiameter  # Temporary, check if it is a good idea to dynamically modify capstan diameter according to results
-    global vfd_attempts_on_same_frame, vfd_CurrentFrame_previous
+    global vfd_attempts_on_same_frame
     global scan_error_counter, scan_error_total_frames_counter
     global steps_submitted, steps_completed, last_steps_time
 
@@ -3215,15 +3233,39 @@ def capture_loop():
             # Convert PIL Image to NumPy array (RGB -> BGR for cv2)
             image_np = np.array(sample_image)  # PIL gives RGB by default
             image_bgr = cv2.cvtColor(image_np, cv2.COLOR_RGB2BGR)  # Convert RGB to BGR
-            centered, offset = is_frame_centered(image_bgr, FilmType, threshold=MisalignedFrameTolerance)
             img_height = sample_image.size[1]
-            pixels_per_step = img_height // (FrameStepsS8 if FilmType == 'S8' else FrameStepsR8)   # Height divided by number of steps = pixels per step
-            vfd_CurrentFrame_previous = CurrentFrame
-            if not centered and offset > 0: # If not centered and offset < 0 it is too late, film cannot go back, so capture as is (at most flag it as bad)
-                if CurrentFrame == vfd_CurrentFrame_previous:
-                    vfd_attempts_on_same_frame += 1
-                #draw_preview_image(sample_image, 0, 0)
-                if offset > 100:
+            if FilmType == 'R8':
+                measurement = r8_visual_measurement(image_bgr)
+                reason = None
+                if measurement is None:
+                    reason = "Could not locate the R8 perforations in the left side of the image."
+                else:
+                    offset, pitch = measurement
+                    pixels_per_step = pitch / FrameStepsR8
+                    # The misalignment alarm defaults to 8%, too coarse for motor control.
+                    margin = max(1, min(img_height * MisalignedFrameTolerance / 100, pitch * 0.01))
+                    centered = abs(offset) <= margin
+                    if session_frames == 0 and offset < -margin and not vfd_attempts_on_same_frame:
+                        offset += round(pitch)  # Acquire the first reachable center.
+                    if not centered and offset > 0:
+                        reason = r8_correction_stop_reason(r8_corrections, offset, pixels_per_step)
+                        if reason:
+                            reason += f" Remaining offset {offset} px (target ±{margin:.1f} px)."
+                if reason:
+                    stop_scan()
+                    logging.warning("R8 VisualDetect stopped before frame %s: %s Corrections (offset px, steps): %s",
+                                    CurrentFrame + 1, reason, r8_corrections)
+                    tk.messagebox.showwarning("R8 VisualDetect stopped", reason, parent=win)
+                    return
+            else:
+                centered, offset = is_frame_centered(image_bgr, FilmType, threshold=MisalignedFrameTolerance)
+                pixels_per_step = img_height // FrameStepsS8
+            if not centered and offset > 0:
+                vfd_attempts_on_same_frame += 1
+                if FilmType == 'R8':
+                    steps_to_advance = max(1, round(0.8 * offset / pixels_per_step))
+                    r8_corrections.append((offset, steps_to_advance))
+                elif offset > 100:
                     steps_to_advance = (offset // pixels_per_step) - 5
                 elif offset > 20:
                     steps_to_advance = 8
@@ -3240,12 +3282,17 @@ def capture_loop():
                     logging.error(f"VFD: {CurrentFrame} produced no steps to advance ({steps_to_advance}), to be captured as-is.")
             else:
                 NewFrameAvailable = True
-                steps_to_next = (FrameStepsS8 if FilmType == 'S8' else FrameStepsR8) - (offset//pixels_per_step) - 20 # Add (or remove) the small ofset allowed by margin when centered, or excess offfset if too far
+                if FilmType == 'R8':
+                    # Positive residual needs extra forward travel. Approach the next
+                    # center from 20 steps short so final alignment stays forward-only.
+                    steps_to_next = max(1, FrameStepsR8 + round(offset / pixels_per_step) - 20)
+                else:
+                    steps_to_next = FrameStepsS8 - (offset//pixels_per_step) - 20 # Add (or remove) the small ofset allowed by margin when centered, or excess offfset if too far
                 scan_error_total_frames_counter += 1
                 scan_error_counter_value.set(f"{scan_error_counter} ({scan_error_counter*100/scan_error_total_frames_counter:.1f}%)")
                 if centered:
                     logging.info(f"VFD: {CurrentFrame} was captured within {offset} pixels of the right position.")
-                    if vfd_attempts_on_same_frame > 10:
+                    if FilmType == 'S8' and vfd_attempts_on_same_frame > 10:
                         CapstanDiameter +=0.1
                         logging.debug(f"VFD frame {CurrentFrame} took too many attempts, increasing capstan diameter to  {CapstanDiameter:.1f}")
                     else:
@@ -3255,10 +3302,11 @@ def capture_loop():
                         scan_error_counter += 1
                     scan_error_counter_value.set(f"{scan_error_counter} ({scan_error_counter*100/scan_error_total_frames_counter:.1f}%)")
                     logging.warning(f"VFD: Frame {CurrentFrame} was captured past the correct position (by {abs(offset)} pixels), it might not be correct.")
-                    if abs(offset) > 20:
+                    if FilmType == 'S8' and abs(offset) > 20:
                         CapstanDiameter -=0.1
                         logging.debug(f"VFD frame {CurrentFrame} captured past position, reducing capstan diameter to  {CapstanDiameter:.1f}")
                 vfd_attempts_on_same_frame = 0
+                r8_corrections.clear()
             # If centered, or gone too far, or offset too small to handle, let the code flow in the standard flow to do the normal capture
         if NewFrameAvailable:
             # Update remaining time
