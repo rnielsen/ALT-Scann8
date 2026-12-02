@@ -106,7 +106,9 @@ if hw_panel_installed:
 import threading
 import queue
 import cv2
-from r8_visual import measure_r8_frame, r8_correction_stop_reason
+from r8_visual import record_auto_forward
+from r8_visual import R8Advance, measure_r8_frame, r8_correction_stop_reason, r8_picture_bounds, r8_short_travel
+from r8_visual import r8_full_travel, r8_motion_view
 import re
 
 from camera_resolutions import CameraResolutions
@@ -145,6 +147,7 @@ HdrFrameFilenamePattern = "picture-%05d.%1d.%s"  # HDR frames using standard fil
 StillFrameFilenamePattern = "still-picture-%05d-%02d.jpg"
 CurrentFrame = 0  # bild in original code from Torulf
 vfd_attempts_on_same_frame = 0      # Used by VFD to calculate statistics
+r8_advance = None  # Active only during a fast R8 VisualDetect JPEG scan
 r8_corrections = []  # (offset in pixels, commanded steps) for the pending frame
 steps_completed = False
 steps_submitted = False
@@ -1790,11 +1793,46 @@ def adjust_auto_fine_tune():
     auto_fine_tune_wait = 5    # wait 5 frames to see the effect of this change
 
 
-def r8_visual_measurement(img, compensate=True):
-    height = img.shape[0]
+def r8_target_y(height, compensate=True):
     shift = FrameVCenterImageShift if compensate else 0
-    target = height // 2 + (round(shift * height / PreviewHeight) if PreviewHeight else shift)
-    return measure_r8_frame(img, target)
+    return height // 2 + (round(shift * height / PreviewHeight) if PreviewHeight else shift)
+
+
+def r8_visual_measurement(img, compensate=True):
+    return measure_r8_frame(img, r8_target_y(img.shape[0], compensate))
+
+
+def previous_r8_image():
+    # Read the actual last saved frame only on recovery. This also works after
+    # restarting the app, when the prior capture is no longer in memory.
+    path = frame_path(CurrentDir, FrameFilenamePattern % (CurrentFrame, FileType))
+    try:
+        with Image.open(path) as saved:
+            previous = np.asarray(saved.convert("RGB"))
+    except OSError:
+        return None
+    if NegativeImage:
+        previous = 255 - previous
+    return previous
+
+
+def confirmed_r8_short_advance(image, offset, pitch):
+    previous = previous_r8_image()
+    if previous is None:
+        return None
+    last = r8_visual_measurement(previous)
+    if last is None or abs(last[1] - pitch) > pitch * 0.04:
+        return None
+    return r8_short_travel(previous, image, last[0] - offset, pitch)
+
+
+def confirmed_r8_full_advance(image, offset):
+    # Only valid directly after the last saved frame's ordinary forward move.
+    if (r8_advance.previous_phase is None or not r8_advance.reference_pitch
+            or r8_advance.target_before_move is not None or r8_corrections or r8_advance.search_steps):
+        return False
+    expected = r8_advance.last_pitch * (1 + r8_advance.previous_phase) - offset
+    return r8_full_travel(previous_r8_image(), image, expected, r8_advance.reference_pitch)
 
 
 def is_frame_centered(img, film_type ='S8', compensate=True, threshold=10, slice_width=10):
@@ -2650,7 +2688,7 @@ def capture_hdr(mode):
         save_frame(FrameFilenamePattern % (CurrentFrame, FileType), img.save, quality=95)
 
 
-def capture_single(mode):
+def capture_single(mode, image=None):
     global CurrentFrame
     global total_wait_time_save_image, PreviewModuleValue
     global hw_panel, hw_panel_installed
@@ -2680,7 +2718,7 @@ def capture_single(mode):
             else:
                 request.release()
         else:
-            captured_image = camera.capture_image("main")
+            captured_image = image if image is not None else camera.capture_image("main")
             if NegativeImage:
                 captured_image = reverse_image(captured_image)
             queue_item = tuple((IMAGE_TOKEN, captured_image, CurrentFrame, 0))
@@ -2712,7 +2750,7 @@ def capture_single(mode):
             finally:
                 request.release()
         else:
-            captured_image = camera.capture_image("main")
+            captured_image = image if image is not None else camera.capture_image("main")
             if NegativeImage:
                 captured_image = reverse_image(captured_image)
             draw_preview_image(captured_image, CurrentFrame, 0)
@@ -2733,11 +2771,11 @@ def capture_single(mode):
 # 'manual': Manual capture during manual scan (display and save)
 # 'still': Button to capture still (specific filename)
 # 'preview': Manual scan, display only, do not save
-def capture(mode):
+def capture(mode, image=None):
     if save_failure is not None:
         return False
     try:
-        _capture(mode)
+        _capture(mode, image)
         return save_failure is None
     except CaptureSaveError:
         return False
@@ -2746,21 +2784,14 @@ def capture(mode):
         return False
 
 
-def _capture(mode):
-    global PreviousCurrentExposure, PreviewModuleValue
-    global PreviousGainRed, PreviousGainBlue
+def prepare_capture_exposure(frame_number):
+    global PreviousCurrentExposure, PreviousGainRed, PreviousGainBlue
     global total_wait_time_autoexp, total_wait_time_awb
-    global CurrentStill
-
-    if SimulatedRun or CameraDisabled:
-        return
-
-    os.chdir(CurrentDir)
 
     # Wait for auto exposure to adapt only if allowed (and if not using HDR)
     # If AE disabled, only enter as per preview_module to refresh values
     if AutoExpEnabled and not HdrCaptureActive and (
-            ExposureWbAdaptPause or CurrentFrame % PreviewModuleValue == 0):
+            ExposureWbAdaptPause or frame_number % PreviewModuleValue == 0):
         curtime = time.time()
         wait_loop_count = 0
         while True:  # In case of exposure change, give time for the camera to adapt
@@ -2796,7 +2827,7 @@ def _capture(mode):
 
     # Wait for auto white balance to adapt only if allowed
     # If AWB disabled, only enter as per preview_module to refresh values
-    if AutoWbEnabled and (ExposureWbAdaptPause or CurrentFrame % PreviewModuleValue == 0):
+    if AutoWbEnabled and (ExposureWbAdaptPause or frame_number % PreviewModuleValue == 0):
         curtime = time.time()
         wait_loop_count = 0
         while True:  # In case of exposure change, give time for the camera to adapt
@@ -2832,6 +2863,14 @@ def _capture(mode):
     else:
         time_awb.add_value(0)
 
+
+def _capture(mode, image=None):
+    global CurrentStill
+    if SimulatedRun or CameraDisabled:
+        return
+    os.chdir(CurrentDir)
+    if image is None:
+        prepare_capture_exposure(CurrentFrame)
     if PiCam2PreviewEnabled:
         if mode == 'still':
             save_frame(StillFrameFilenamePattern % (CurrentFrame, CurrentStill),
@@ -2842,7 +2881,8 @@ def _capture(mode):
             save_frame(FrameFilenamePattern % (CurrentFrame, FileType), camera.switch_mode_and_capture_file, capture_config)
     else:
         # Allow time to stabilize image, it can get too fast with PiCamera2
-        time.sleep(StabilizationDelayValue/1000)
+        if image is None:
+            time.sleep(StabilizationDelayValue/1000)
         if mode == 'still':
             captured_image = camera.capture_image("main")
             save_frame(StillFrameFilenamePattern % (CurrentFrame, CurrentStill), captured_image.save)
@@ -2852,7 +2892,7 @@ def _capture(mode):
                 # Stabilization delay for HDR managed inside capture_hdr
                 capture_hdr(mode)
             else:
-                capture_single(mode)
+                capture_single(mode, image)
 
     ConfigData["CurrentDate"] = str(datetime.now())
     ConfigData["CurrentFrame"] = str(CurrentFrame)
@@ -3068,9 +3108,75 @@ def capture_loop_simulated():
                 ScanStopRequested = True  # Stop in next capture loop
 
 
+def archive_r8_reject(photo, reason):
+    folder = os.path.join(CurrentDir, "R8-review")
+    name = f"before-{CurrentFrame + 1:05d}-{datetime.now():%Y%m%d-%H%M%S-%f}-{r8_advance.search_steps}steps.jpg"
+    path = os.path.join(folder, name)
+    try:
+        os.makedirs(folder, exist_ok=True)
+        photo.save(path + ".tmp", format="JPEG", quality=95)
+        os.replace(path + ".tmp", path)
+        with open(os.path.join(folder, "review.log"), "a", encoding="utf-8") as review:
+            print(f"{name}\t{reason}", file=review)
+    except OSError as exc:
+        logging.warning("Could not archive R8 review photo %s: %s", path, exc)
+        try:
+            os.unlink(path + ".tmp")
+        except FileNotFoundError:
+            pass
+        except OSError as cleanup_error:
+            logging.warning("Could not remove incomplete R8 review photo: %s", cleanup_error)
+
+
+def record_r8_search_steps(steps, measurement):
+    advance = r8_advance
+    before = advance.search_steps
+    advance.search_steps += steps
+    frame_steps = round(advance.steps_per_pitch)
+    if math.ceil(before / frame_steps) < math.ceil(advance.search_steps / frame_steps):
+        try:
+            record_auto_forward(CurrentDir, CurrentFrame + 1, *(measurement or (None, None)))
+        except OSError as exc:
+            logging.warning("Could not record possible R8 skip: %s", exc)
+
+
+def search_r8_forward(photo, view, measurement, reason):
+    """Schedule one probe, or return the stop reason after checking the final position."""
+    advance = r8_advance
+    steps = advance.search_move(measurement, photo.height)
+    if steps <= 0:
+        return f"No usable R8 match after three frame lengths of forward search. {reason}"
+    archive_r8_reject(photo, reason)
+    record_r8_search_steps(steps, measurement)
+    advance.previous_phase = None  # Unknown skipped frames cannot train the step estimate.
+    advance.target_before_move = None
+    advance.watch_feed(view, steps)
+    logging.info("R8 search before frame %d: %s; advancing %d steps (%d total)",
+                 CurrentFrame + 1, reason, steps, advance.search_steps)
+    scan_advance_steps(steps)
+    win.after(10, capture_loop)
+    return None
+
+
+def retry_r8_feed(photo, view, measurement):
+    advance = r8_advance
+    steps = advance.feed_retry_steps()
+    if not steps:
+        return False
+    reason = f"Feed paused after earlier travel. Retrying {steps} steps. Measurement {measurement}."
+    archive_r8_reject(photo, reason)
+    logging.info("R8 before frame %d: %s", CurrentFrame + 1, reason)
+    if advance.search_steps:
+        record_r8_search_steps(steps, measurement)
+    advance.watch_feed(view, steps, retry=True)
+    scan_advance_steps(steps)
+    win.after(10, capture_loop)
+    return True
+
+
 def start_scan():
     global win
-    global vfd_attempts_on_same_frame
+    global vfd_attempts_on_same_frame, r8_advance
     global ScanOngoing
     global CurrentScanStartFrame, CurrentScanStartTime
     global ScanStopRequested
@@ -3116,6 +3222,11 @@ def start_scan():
 
         vfd_attempts_on_same_frame = 0
         r8_corrections.clear()
+        r8_advance = None
+        if (FrameDetectMode == 'VFD' and FilmType == 'R8' and FileType == 'jpg'
+                and not HdrCaptureActive and not PiCam2PreviewEnabled and ConfigData.get('FastR8JPEG', True)):
+            r8_advance = R8Advance(FrameStepsR8, ConfigData.get("R8MidAdvance", False))
+            logging.info("Starting fast R8 VisualDetect JPEG capture")
         ScanOngoing = True
         custom_spinboxes_kbd_lock(win)
         last_frame_time = time.time() + 3
@@ -3211,6 +3322,7 @@ def capture_loop():
                                       "Please delete some files before continuing current scan.")
             disk_space_error_to_notify = False
     elif ScanOngoing:
+        accepted_image = None
         if FrameDetectMode == 'VFD':
             # If we are in Visual Frame Detection mode, we need to:
             #   - Capture a snap
@@ -3222,48 +3334,210 @@ def capture_loop():
                     win.after(10, capture_loop)
                     return # loop again to see if next attempt is OK
                 else:
+                    if not steps_completed and r8_advance is not None:
+                        steps_submitted = False
+                        stop_scan()
+                        logging.warning("R8 motor acknowledgement timed out before frame %s", CurrentFrame + 1)
+                        tk.messagebox.showwarning("R8 VisualDetect stopped", "Motor advance was not confirmed.", parent=win)
+                        return
                     if not steps_completed: # Timeout waiting for steps completion confirmation from Arduino: Continue
                         logging.warning(f"VFD: Frame {CurrentFrame}, timeout waiting for response comfirming required steps done")
                     else:
                         logging.debug(f"VFD: Frame {CurrentFrame}, response received comfirming required steps done")
                     steps_submitted = False
                     steps_completed = False
-            time.sleep(0.05) # wait for film to settle (50 ms is enough, this is not the captured imnage, just to determine position)
-            sample_image = camera.capture_image("main")
-            # Convert PIL Image to NumPy array (RGB -> BGR for cv2)
-            image_np = np.array(sample_image)  # PIL gives RGB by default
-            image_bgr = cv2.cvtColor(image_np, cv2.COLOR_RGB2BGR)  # Convert RGB to BGR
-            img_height = sample_image.size[1]
+            try:
+                if r8_advance is not None:
+                    prepare_capture_exposure(CurrentFrame + 1)
+                    time.sleep(max(0.05, StabilizationDelayValue / 1000))
+                else:
+                    time.sleep(0.05)
+                sample_image = camera.capture_image("main")
+            except OSError as exc:
+                logging.exception("Camera failed before frame %d", CurrentFrame + 1)
+                stop_scan()
+                tk.messagebox.showerror("VisualDetect camera error", str(exc), parent=win)
+                return
+            image_np = np.asarray(sample_image)
+            img_height = sample_image.height
             if FilmType == 'R8':
-                measurement = r8_visual_measurement(image_bgr)
+                measurement = r8_visual_measurement(image_np)
+                picture_verified = False
+                auto_search = r8_advance is not None and ConfigData.get("R8AutoForward", False)
+                view = r8_motion_view(image_np) if auto_search else None
+                motion = r8_advance.feed_status(view) if auto_search else None
+                if r8_advance is not None:
+                    r8_advance.photos += 1
+                if motion == "recheck":
+                    win.after(750 if r8_advance.feed_retry_steps() else 100, capture_loop)
+                    return
+                if motion == "stalled" and retry_r8_feed(sample_image, view, measurement):
+                    return
+                searching = auto_search and r8_advance.search_steps > 0
+                tracked_move = r8_advance is not None and r8_advance.target_before_move is not None
+                reference = r8_advance.reference_pitch if r8_advance is not None else None
+                pitch_problem = None
+                if measurement and reference and abs(measurement[1] - reference) > 0.10 * reference:
+                    bounds = r8_picture_bounds(image_np, reference)
+                    if bounds is None:
+                        pitch_problem = (f"Measured pitch {measurement[1]:.1f} px, recent median {reference:.1f} px. "
+                                         "Could not confirm both picture lines.")
+                    measurement = None
+                    if bounds is not None:
+                        top, bottom = bounds
+                        measurement = round((top + bottom) / 2 - r8_target_y(img_height)), bottom - top
+                        picture_verified = True
+                if motion == "probe" and measurement:
+                    offset, pitch = measurement
+                    safe_offset = (img_height - pitch) / 2 - 0.02 * pitch
+                    if abs(offset) <= safe_offset and confirmed_r8_full_advance(image_np, offset):
+                        logging.info("R8 frame %d: full advance confirmed from overlapping picture detail", CurrentFrame + 1)
+                        motion = None
+                        r8_advance.before_feed = None
+                        r8_advance.moved_since_save = True
+                        picture_verified = True
+                unexpected_travel = None
+                if tracked_move and measurement is not None:
+                    raw_offset, pitch = measurement
+                    remaining = r8_advance.tracked_offset(raw_offset, pitch)
+                    if remaining is None:
+                        unexpected_travel = (f"Measured offset {raw_offset:+d} px at pitch {pitch:.1f} px; "
+                                             f"last move requested {r8_advance.commanded_fraction:.2f} of a frame.")
+                        measurement = None
+                    else:
+                        if remaining != raw_offset:
+                            picture_verified = False
+                        measurement = remaining, pitch
+                    logging.debug("R8 checkpoint before frame %d: measured %s px, remaining %s px",
+                                  CurrentFrame + 1, raw_offset, remaining)
+                if r8_advance is not None and not searching and motion is None:
+                    # A single suspect reading should not end a scan. Sample again
+                    # at the same position before considering any further motion.
+                    if measurement is None:
+                        suspect_fit = True
+                    else:
+                        offset, pitch = measurement
+                        if not tracked_move and r8_corrections and offset < 0:
+                            # A recovery move is capped below half a pitch. If the
+                            # same film frame is still nearest, keep tracking the
+                            # selected forward target across the perforation boundary.
+                            previous = r8_corrections[-1][0]
+                            forward = offset + round(pitch)
+                            if previous > pitch / 2 and -0.02 * pitch <= previous - forward <= pitch / 2:
+                                offset = forward
+                                measurement = offset, pitch
+                        suspect_fit = offset < -((img_height - pitch) / 2 - 0.02 * pitch) or pitch >= img_height
+                    if suspect_fit and not r8_advance.fit_rechecked:
+                        r8_advance.fit_rechecked = True
+                        if auto_search:
+                            archive_r8_reject(sample_image, unexpected_travel or pitch_problem or f"Stationary recheck. Measurement {measurement}")
+                        logging.info("Rechecking R8 frame %d without moving film: %s", CurrentFrame + 1,
+                                     unexpected_travel or (measurement if measurement is not None else "no perforation measurement"))
+                        win.after(100, capture_loop)
+                        return
+                    if suspect_fit and not tracked_move:
+                        reference_pitch = reference or r8_advance.last_pitch or (measurement[1] if measurement else None)
+                        bounds = r8_picture_bounds(image_np, reference_pitch) if reference_pitch else None
+                        if bounds is None and measurement is None and reference and not r8_corrections:
+                            candidate = r8_picture_bounds(image_np, reference, require_overlap=True)
+                            if candidate is not None:
+                                offset = round(sum(candidate) / 2 - r8_target_y(img_height))
+                                if confirmed_r8_full_advance(image_np, offset):
+                                    bounds = candidate
+                        if bounds is not None:
+                            top, bottom = bounds
+                            measurement = round((top + bottom) / 2 - r8_target_y(img_height)), bottom - top
+                            picture_verified = True
+                            logging.info("R8 frame %d confirmed by picture lines at %.1f and %.1f px",
+                                         CurrentFrame + 1, top, bottom)
+                        elif measurement and offset < 0 and CurrentFrame > 0 and not r8_corrections:
+                            traveled = confirmed_r8_short_advance(image_np, offset, pitch)
+                            if traveled is not None:
+                                # The nearest center belongs to the frame already
+                                # saved. The wanted center is one pitch farther down.
+                                measurement = offset + round(pitch), pitch
+                                logging.info("R8 frame %d: matched %d px of travel from frame %d; "
+                                             "%d px still to advance", CurrentFrame + 1, traveled,
+                                             CurrentFrame, measurement[0])
                 reason = None
-                if measurement is None:
-                    reason = "Could not locate the R8 perforations in the left side of the image."
+                if motion == "stalled":
+                    reason = "The picture did not change after a fractional feed and a stationary recheck."
+                    if r8_advance.feed_retried:
+                        reason += " The retry for this frame has been used."
+                    reason += " Check film transport."
+                elif motion == "probe":
+                    reason = "The picture repeated after a frame advance. Checking fractional travel."
+                elif measurement is None:
+                    reason = (f"Unexpected film travel after a partial advance. {unexpected_travel}" if unexpected_travel
+                              else pitch_problem or "Could not locate the R8 perforations in the left side of the image.")
                 else:
                     offset, pitch = measurement
                     pixels_per_step = pitch / FrameStepsR8
                     # The misalignment alarm defaults to 8%, too coarse for motor control.
                     margin = max(1, min(img_height * MisalignedFrameTolerance / 100, pitch * 0.01))
-                    centered = abs(offset) <= margin
-                    if session_frames == 0 and offset < -margin and not vfd_attempts_on_same_frame:
-                        offset += round(pitch)  # Acquire the first reachable center.
-                    if not centered and offset > 0:
+                    if r8_advance is not None:
+                        pixels_per_step = pitch / r8_advance.steps_per_pitch
+                        # Reserve 2% of a pitch beyond a full film frame on both sides.
+                        safe_offset = (img_height - pitch) / 2 - 0.02 * pitch
+                        margin = min(80 * img_height / 1520, safe_offset)
+                    centered = picture_verified or abs(offset) <= margin
+                    first_frame_limit = safe_offset if r8_advance is not None else margin
+                    if (not auto_search and not centered and session_frames == 0 and offset < -first_frame_limit
+                            and not vfd_attempts_on_same_frame and margin >= 0):
+                        acquire_forward = r8_advance is None or CurrentFrame == 0
+                        if not acquire_forward:
+                            # Starting an existing sequence may mean the wanted
+                            # frame has already passed. Let the operator decide.
+                            acquire_forward = tk.messagebox.askyesno(
+                                "Resume R8 scan",
+                                f"The photo does not show whether film frame {CurrentFrame + 1} "
+                                "is entering or has already passed. Advance to the next visible "
+                                "frame? This could skip one film frame. Choose No to leave the film in place.",
+                                default="no", parent=win)
+                        if acquire_forward:
+                            offset += round(pitch)
+                            logging.info("Acquiring the next reachable R8 center before frame %d", CurrentFrame + 1)
+                    if searching:
+                        centered = abs(offset) <= safe_offset
+                        if not centered:
+                            reason = f"R8 search found a sprocket match outside the capture area ({offset:+d} px)."
+                    elif r8_advance is not None and not picture_verified and (margin < 0 or offset < -safe_offset):
+                        reason = f"Could not confirm a complete R8 picture. Offset {offset:+d} px, pitch {pitch:.1f} px."
+                    elif not centered and offset > 0:
                         reason = r8_correction_stop_reason(r8_corrections, offset, pixels_per_step)
                         if reason:
                             reason += f" Remaining offset {offset} px (target ±{margin:.1f} px)."
                 if reason:
+                    if auto_search:
+                        if motion != "stalled":
+                            reason = search_r8_forward(sample_image, view, measurement, reason)
+                            if reason is None:
+                                return
+                        archive_r8_reject(sample_image, reason)
                     stop_scan()
+                    if r8_advance is not None and scan_error_log_fullpath:
+                        diagnostic = os.path.join(os.path.dirname(scan_error_log_fullpath), "R8-last-stop.jpg")
+                        try:
+                            sample_image.save(diagnostic, quality=95)
+                        except OSError as exc:
+                            logging.warning("Could not save R8 diagnostic photo: %s", exc)
                     logging.warning("R8 VisualDetect stopped before frame %s: %s Corrections (offset px, steps): %s",
                                     CurrentFrame + 1, reason, r8_corrections)
                     tk.messagebox.showwarning("R8 VisualDetect stopped", reason, parent=win)
                     return
             else:
+                image_bgr = cv2.cvtColor(image_np, cv2.COLOR_RGB2BGR)
                 centered, offset = is_frame_centered(image_bgr, FilmType, threshold=MisalignedFrameTolerance)
                 pixels_per_step = img_height // FrameStepsS8
             if not centered and offset > 0:
                 vfd_attempts_on_same_frame += 1
                 if FilmType == 'R8':
-                    steps_to_advance = max(1, round(0.8 * offset / pixels_per_step))
+                    correction_px = 0.8 * offset
+                    if r8_advance is not None and not r8_advance.check_mid_advance and offset > pitch / 2:
+                        correction_px = min(correction_px, 0.35 * pitch)
+                    steps_to_advance = max(1, round(correction_px / pixels_per_step))
+                    if r8_advance is not None and (tracked_move or r8_advance.check_mid_advance):
+                        steps_to_advance = r8_advance.bounded_move(offset / pitch, 0.98 * offset / pixels_per_step)
                     r8_corrections.append((offset, steps_to_advance))
                 elif offset > 100:
                     steps_to_advance = (offset // pixels_per_step) - 5
@@ -3274,6 +3548,8 @@ def capture_loop():
                 if vfd_attempts_on_same_frame > 1:
                     logging.debug(f"VFD attempts on same frame {CurrentFrame} = {vfd_attempts_on_same_frame}, offset = {offset}, steps = {steps_to_advance}")
                 if steps_to_advance > 0:
+                    if FilmType == 'R8' and auto_search:
+                        r8_advance.watch_feed(view, steps_to_advance)
                     scan_advance_steps(steps_to_advance)
                     logging.debug(f"VFD: Advancing frame {CurrentFrame} by {steps_to_advance} steps, @{pixels_per_step} pixels per step = ({pixels_per_step*steps_to_advance} pixels)")
                     win.after(10, capture_loop)
@@ -3282,7 +3558,18 @@ def capture_loop():
                     logging.error(f"VFD: {CurrentFrame} produced no steps to advance ({steps_to_advance}), to be captured as-is.")
             else:
                 NewFrameAvailable = True
-                if FilmType == 'R8':
+                if r8_advance is not None:
+                    accepted_image = sample_image
+                    photos = r8_advance.photos
+                    r8_advance.photos = 0
+                    if searching:
+                        logging.info("R8 lock recovered at output frame %d after %d search steps",
+                                     CurrentFrame + 1, r8_advance.search_steps)
+                        r8_advance.search_steps = 0
+                    steps_to_next = r8_advance.next_advance(offset, pitch, r8_corrections)
+                    logging.info("Fast R8 frame %d: photos=%d offset=%+d px pitch=%.1f px next=%d steps",
+                                 CurrentFrame + 1, photos, offset, pitch, steps_to_next)
+                elif FilmType == 'R8':
                     # Positive residual needs extra forward travel. Approach the next
                     # center from 20 steps short so final alignment stays forward-only.
                     steps_to_next = max(1, FrameStepsR8 + round(offset / pixels_per_step) - 20)
@@ -3329,7 +3616,7 @@ def capture_loop():
             session_frames += 1
             register_frame()
             CurrentStill = 1
-            if not capture('normal'):
+            if not capture('normal', accepted_image):
                 win.after(5, capture_loop)
                 return
             if FrameDetectMode == 'PFD':
@@ -3349,6 +3636,8 @@ def capture_loop():
                         return
             else:   # VFD
                 logging.debug(f"Frame {CurrentFrame}: Advancing to next frame using {steps_to_next} steps")
+                if FilmType == 'R8' and auto_search:
+                    r8_advance.watch_feed(view, steps_to_next)
                 scan_advance_steps(steps_to_next)
                 NewFrameAvailable = False
             ConfigData["CurrentDate"] = str(datetime.now())
@@ -4086,6 +4375,9 @@ def load_session_data_post_init():
                 if 'HdrBracketShift' in ConfigData:
                     HdrBracketShift = ConfigData["HdrBracketShift"]
                     hdr_bracket_shift_value.set(HdrBracketShift)
+                fast_r8_value.set(ConfigData.get('FastR8JPEG', True))
+                r8_mid_value.set(ConfigData.get('R8MidAdvance', False))
+                r8_auto_value.set(ConfigData.get("R8AutoForward", False))
                 if 'VFD' in ConfigData:
                     if ConfigData["VFD"]:
                         FrameDetectMode = 'VFD'
@@ -5155,6 +5447,10 @@ def uv_brightness_validation(new_value):
     return value_validation(new_value, uv_brightness_spinbox, 1, 255, 255)
 
 
+def cmd_fast_r8_jpeg():
+    ConfigData["FastR8JPEG"] = fast_r8_value.get()
+
+
 def cmd_vfd_mode():
     global FrameDetectMode
     if vfd_mode_value.get():
@@ -5457,7 +5753,7 @@ def create_widgets():
     global uv_brightness_value, uv_brightness_spinbox
     global scan_error_counter_value, scan_error_counter_value_label, detect_misaligned_frames_btn, detect_misaligned_frames
     global capture_info_str
-    global vfd_mode_value
+    global vfd_mode_value, fast_r8_value, r8_mid_value, r8_auto_value
     global default_canvas_bg_color
     global focus_peaking_enabled_var, focus_peaking_checkbox
 
@@ -6784,6 +7080,32 @@ def create_widgets():
         vfd_mode_btn.widget_type = "experimental"
         vfd_mode_btn.grid(row=experimental_row, column=0, columnspan=2,padx=x_pad, pady=y_pad)
         as_tooltips.add(vfd_mode_btn, "Activate VisualDetect mode (Visual Frame Detection, phototransistor not used)")
+
+        fast_r8_value = tk.BooleanVar(value=True)
+        fast_r8_btn = tk.Checkbutton(experimental_miscellaneous_frame, variable=fast_r8_value,
+                                     font=("Arial", FontSize - 1), text="Fast R8 JPEG",
+                                     command=cmd_fast_r8_jpeg)
+        fast_r8_btn.widget_type = "experimental"
+        fast_r8_btn.grid(row=experimental_row + 1, column=0, columnspan=2, padx=x_pad, pady=y_pad)
+        as_tooltips.add(fast_r8_btn, "Learn the R8 advance and save the alignment photo for non-HDR VisualDetect JPEG scans.")
+
+        r8_mid_value = tk.BooleanVar(value=False)
+        mid_btn = tk.Checkbutton(experimental_miscellaneous_frame, variable=r8_mid_value,
+                                 font=("Arial", FontSize - 1), text="Check mid-advance",
+                                 command=lambda: ConfigData.update(R8MidAdvance=r8_mid_value.get()))
+        mid_btn.widget_type = "experimental"
+        mid_btn.grid(row=experimental_row + 2, column=0, columnspan=2, padx=x_pad, pady=y_pad)
+        as_tooltips.add(mid_btn, "For Fast R8 JPEG, check film travel after each half-frame move. "
+                                 "Useful when the film advances unevenly.")
+
+        r8_auto_value = tk.BooleanVar(value=False)
+        auto_btn = tk.Checkbutton(experimental_miscellaneous_frame, variable=r8_auto_value,
+                                  font=("Arial", FontSize - 1), text="Auto-forward on lost lock",
+                                  command=lambda: ConfigData.update(R8AutoForward=r8_auto_value.get()))
+        auto_btn.widget_type = "experimental"
+        auto_btn.grid(row=experimental_row + 3, column=0, columnspan=2, padx=x_pad, pady=y_pad)
+        as_tooltips.add(auto_btn, "Save rejected views in R8-review and search forward up to three frame lengths. "
+                                  "If film moved and then stalled, retry once before stopping.")
 
     # Adjust plotter size based on right  frames
     win.update_idletasks()

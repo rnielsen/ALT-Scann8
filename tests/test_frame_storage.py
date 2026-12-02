@@ -147,5 +147,289 @@ class CaptureSaveTests(unittest.TestCase):
             self.assertFalse(scanner.capture('normal'))
 
 
+class FastR8CaptureTests(unittest.TestCase):
+    def setUp(self):
+        self.output = tempfile.TemporaryDirectory()
+        self.addCleanup(self.output.cleanup)
+        self.addCleanup(os.chdir, os.getcwd())
+        self.camera = Mock()
+        self.save_queue = queue.Queue()
+        self.motion = Mock()
+        state = dict(
+            ScanOngoing=True, ScanStopRequested=False, FrameDetectMode='VFD', FilmType='R8',
+            FrameStepsR8=235, r8_advance=scanner.R8Advance(235), r8_corrections=[],
+            vfd_attempts_on_same_frame=0, session_frames=0, steps_submitted=False,
+            FrameVCenterImageShift=0, PreviewHeight=300, CurrentFrame=0, CurrentScanStartFrame=0,
+            CurrentDir=self.output.name, ConfigData={'FilmType': 'R8'}, save_failure=None,
+            FileType='jpg', HdrCaptureActive=False, PiCam2PreviewEnabled=False, NegativeImage=False,
+            SimulatedRun=False, CameraDisabled=False, DisableThreads=False, ExpertMode=False,
+            StabilizationDelayValue=0, PreviewModuleValue=1, NewFrameAvailable=False,
+            frames_to_go_str=Mock(get=lambda: ''), camera=self.camera,
+            capture_save_queue=self.save_queue, capture_display_queue=queue.Queue(),
+            register_frame=Mock(), scan_advance_steps=self.motion, prepare_capture_exposure=Mock(),
+            scan_error_counter_value=Mock(), Scanned_Images_number=Mock(),
+            scanned_Images_time_value=Mock(), scanned_Images_fps_value=Mock(), win=Mock(),
+        )
+        globals_patch = patch.multiple(scanner, create=True, **state)
+        globals_patch.start()
+        self.addCleanup(globals_patch.stop)
+
+    def test_only_accepted_camera_photo_is_queued(self):
+        from PIL import Image
+        off_target = Image.new('RGB', (400, 300))
+        accepted = Image.new('RGB', (400, 300))
+        self.camera.capture_image.side_effect = [off_target, accepted]
+        with patch.object(scanner, 'r8_visual_measurement', side_effect=[(55, 210), (12, 210)]):
+            scanner.capture_loop()
+            self.assertTrue(self.save_queue.empty())
+            self.assertEqual(scanner.CurrentFrame, 0)
+            scanner.capture_loop()
+        self.assertEqual(scanner.CurrentFrame, 1)
+        self.assertEqual(self.camera.capture_image.call_count, 2)
+        self.assertEqual(scanner.prepare_capture_exposure.call_count, 2)
+        self.assertEqual(self.save_queue.get_nowait(), (scanner.IMAGE_TOKEN, accepted, 1, 0, self.output.name))
+        self.assertEqual(self.motion.call_count, 2)
+        self.assertEqual(scanner.r8_corrections, [])
+
+    def test_stationary_recheck_saves_picture_with_both_frame_lines(self):
+        from PIL import Image, ImageDraw
+        scanner.session_frames = 1
+        scanner.r8_advance.last_pitch = 210
+        image = Image.new('RGB', (400, 300), 'gray')
+        draw = ImageDraw.Draw(image)
+        for y in (17, 227):
+            draw.rectangle((130, y, 390, y + 5), fill='black')
+        self.camera.capture_image.return_value = image
+        with patch.object(scanner, 'r8_visual_measurement', return_value=(-64, 210)):
+            scanner.capture_loop()
+            self.motion.assert_not_called()
+            self.assertTrue(self.save_queue.empty())
+            with self.assertLogs(level='INFO') as log:
+                scanner.capture_loop()
+        self.assertTrue(any('photos=2' in line for line in log.output))
+        self.assertEqual(self.save_queue.get_nowait()[1], image)
+        self.motion.assert_called_once()
+
+    def test_search_cross_checks_anomalous_pitch_before_saving(self):
+        scanner.ConfigData["R8AutoForward"] = True
+        advance = scanner.r8_advance
+        for pitch in [210, 209, 211, 210, 209]:
+            advance.next_advance(0, pitch, [])
+        advance.search_steps = 1
+        self.camera.capture_image.side_effect = [self.search_photo(0), self.search_photo(30)]
+        with patch.object(scanner, 'r8_visual_measurement', return_value=(0, 150)), \
+                patch.object(scanner, 'r8_picture_bounds', side_effect=[None, (45, 255)]) as lines:
+            scanner.capture_loop()
+            self.assertTrue(self.save_queue.empty())
+            self.assertEqual(scanner.CurrentFrame, 0)
+            scanner.capture_loop()
+        self.assertEqual([call.args[1] for call in lines.call_args_list], [210, 210])
+        self.assertEqual(self.save_queue.get_nowait()[2], 1)
+        self.assertEqual(advance.last_pitch, 210)
+
+    def test_confirmed_short_move_on_resume_corrects_before_saving(self):
+        from PIL import Image
+        scanner.CurrentFrame = 3725
+        self.camera.capture_image.return_value = Image.new('RGB', (400, 300))
+        measurements = [(-64, 210), (-64, 210), (-88, 210), (55, 210), (8, 210)]
+        with patch.object(scanner, 'r8_visual_measurement', side_effect=measurements), \
+                patch.object(scanner, 'confirmed_r8_short_advance', return_value=70), \
+                patch.object(scanner.tk.messagebox, 'askyesno') as prompt:
+            scanner.capture_loop()
+            self.motion.assert_not_called()
+            scanner.capture_loop()
+            self.motion.assert_called_once_with(round(0.35 * 235))
+            scanner.capture_loop()
+            scanner.capture_loop()
+            self.assertTrue(self.save_queue.empty())
+            scanner.capture_loop()
+        prompt.assert_not_called()
+        self.assertEqual(self.save_queue.get_nowait()[2], 3726)
+        self.assertEqual(scanner.CurrentFrame, 3726)
+
+    def test_ambiguous_resume_offers_forward_acquisition(self):
+        from PIL import Image
+        scanner.CurrentFrame = 3726
+        self.camera.capture_image.return_value = Image.new('RGB', (400, 300))
+        with patch.object(scanner, 'r8_visual_measurement', return_value=(-64, 210)), \
+                patch.object(scanner, 'confirmed_r8_short_advance', return_value=None), \
+                patch.object(scanner.tk.messagebox, 'askyesno', return_value=True) as prompt:
+            scanner.capture_loop()
+            scanner.capture_loop()
+        prompt.assert_called_once()
+        self.motion.assert_called_once_with(round(0.35 * 235))
+        self.assertTrue(self.save_queue.empty())
+
+    def test_checkpoint_never_saves_old_frame_on_stall_or_partial_advance(self):
+        from PIL import Image
+        scanner.r8_advance = scanner.R8Advance(290, check_mid_advance=True)
+        scanner.CurrentFrame = 7572
+        scanner.session_frames = 10
+        scanner.r8_advance.next_advance(52, 1060, [])
+        self.camera.capture_image.return_value = Image.new('RGB', (2028, 1520))
+        with patch.object(scanner, 'r8_visual_measurement', side_effect=[
+                (52, 1060), (-451, 1060), (59, 1060)]), \
+                patch.object(scanner, 'confirmed_r8_short_advance') as image_match:
+            for _ in range(2):
+                scanner.capture_loop()
+                self.assertTrue(self.save_queue.empty())
+                self.assertEqual(scanner.CurrentFrame, 7572)
+            scanner.capture_loop()
+        image_match.assert_not_called()
+        self.assertEqual(self.save_queue.get_nowait()[2], 7573)
+        self.assertTrue(all(0 < args.args[0] <= 151 for args in self.motion.call_args_list[:2]))
+
+    def search_photo(self, phase):
+        from PIL import Image, ImageDraw
+        image = Image.new('RGB', (400, 300), 'gray')
+        draw = ImageDraw.Draw(image)
+        for row in range(phase % 100 - 100, 300, 100):
+            draw.rectangle((25, row, 370, row + 30), fill='white')
+        return image
+
+    def test_search_reacquires_at_limit_and_resets_for_another_loss(self):
+        scanner.ConfigData["R8AutoForward"] = True
+        scanner.CurrentFrame = 100
+        travel = [0]
+        self.motion.side_effect = lambda n: travel.__setitem__(0, travel[0] + n)
+        self.camera.capture_image.side_effect = lambda _: self.search_photo(travel[0] * 3)
+        limit = 3 * scanner.FrameStepsR8
+        def measure(_):
+            return (7, 210) if travel[0] == limit else None
+        with patch.object(scanner, 'capture_info_str', Mock(), create=True), \
+                patch.object(scanner, 'r8_visual_measurement', side_effect=measure), \
+                patch.object(scanner.tk.messagebox, 'askyesno') as prompt:
+            for _ in range(12):
+                scanner.capture_loop()
+                if scanner.CurrentFrame == 101:
+                    break
+                self.assertTrue(self.save_queue.empty())
+                self.assertLessEqual(travel[0], limit)
+            self.assertEqual(self.save_queue.get_nowait()[2], 101)
+            self.assertEqual(scanner.r8_advance.search_steps, 0)
+            log = Path(self.output.name) / "R8-auto-forward.log"
+            self.assertEqual(len(log.read_text().splitlines()), 3)
+            self.assertFalse(scanner.r8_advance.check_mid_advance)
+            self.assertGreater(self.motion.call_args.args[0], 0.9 * scanner.FrameStepsR8)
+            scanner.capture_loop()
+            scanner.capture_loop()
+            self.assertGreater(scanner.r8_advance.search_steps, 0)
+            self.assertEqual(len(log.read_text().splitlines()), 4)
+            self.assertFalse(scanner.r8_advance.check_mid_advance)
+            scanner.capture_info_str.set.assert_not_called()
+            self.assertEqual(scanner.CurrentFrame, 101)
+        prompt.assert_not_called()
+        self.assertEqual(frame_files(self.output.name), [])
+        self.assertTrue((Path(self.output.name) / 'R8-review' / 'review.log').is_file())
+
+    def test_missing_lock_stops_at_three_pitches_even_with_mid_advance_enabled(self):
+        scanner.ConfigData.update(R8AutoForward=True, R8MidAdvance=True)
+        scanner.r8_advance.check_mid_advance = True
+        scanner.CurrentFrame = 100
+        self.camera.capture_image.side_effect = lambda _: self.search_photo(self.motion.call_count * 37)
+        with patch.object(scanner, 'r8_visual_measurement', return_value=None), \
+                patch.object(scanner, 'capture_info_str', Mock(), create=True), \
+                patch.object(scanner, 'stop_scan') as stop, patch.object(scanner.tk.messagebox, 'showwarning') as warning:
+            for _ in range(16):
+                scanner.capture_loop()
+                if stop.called:
+                    break
+        stop.assert_called_once()
+        self.assertIn('three frame lengths', warning.call_args.args[1])
+        self.assertEqual(sum(call.args[0] for call in self.motion.call_args_list), 3 * scanner.FrameStepsR8)
+        self.assertEqual(scanner.CurrentFrame, 100)
+        self.assertTrue(self.save_queue.empty())
+        review = Path(self.output.name) / 'R8-review'
+        self.assertEqual(len(list(review.glob('*.jpg'))), self.camera.capture_image.call_count)
+        self.assertEqual(len((review / 'review.log').read_text().splitlines()), self.camera.capture_image.call_count)
+
+    def test_repeated_full_frame_probes_then_detects_stall_even_with_valid_holes(self):
+        scanner.ConfigData["R8AutoForward"] = True
+        image = self.search_photo(0)
+        self.camera.capture_image.return_value = image
+        with patch.object(scanner, 'r8_visual_measurement', return_value=(0, 210)), \
+                patch.object(scanner, 'capture_info_str', Mock(), create=True), \
+                patch.object(scanner, 'stop_scan') as stop, patch.object(scanner.tk.messagebox, 'showwarning') as warning:
+            for _ in range(5):
+                scanner.capture_loop()
+        stop.assert_called_once()
+        self.assertIn('did not change', warning.call_args.args[1])
+        self.assertEqual(self.motion.call_count, 2)  # Normal feed, then a fractional probe.
+        self.assertEqual(scanner.CurrentFrame, 1)
+        self.assertEqual(self.save_queue.qsize(), 1)
+
+    def test_suspected_repeat_saves_confirmed_full_advance_without_probe(self):
+        scanner.ConfigData["R8AutoForward"] = True
+        scanner.CurrentFrame = 100
+        scanner.r8_advance.next_advance(0, 210, [])
+        photo = self.search_photo(0)
+        self.camera.capture_image.return_value = photo
+        with patch.object(scanner.r8_advance, 'feed_status', return_value='probe'), \
+                patch.object(scanner, 'r8_visual_measurement', return_value=(0, 210)), \
+                patch.object(scanner, 'confirmed_r8_full_advance', return_value=True) as check:
+            scanner.capture_loop()
+        check.assert_called_once()
+        self.assertEqual(self.save_queue.get_nowait()[2], 101)
+        self.motion.assert_called_once()
+        self.assertEqual(scanner.r8_advance.search_steps, 0)
+
+    def test_partial_travel_then_interrupted_feed_retries_toward_same_frame(self):
+        scanner.ConfigData["R8AutoForward"] = True
+        advance = scanner.r8_advance
+        advance.check_mid_advance = True
+        positions = (0, 40, 40, 40, 65, 90)
+        self.camera.capture_image.side_effect = [self.search_photo(x) for x in positions]
+        with patch.object(scanner, 'r8_visual_measurement', side_effect=[
+                (0, 210), (-105, 210), (-105, 210), (-105, 210), (52, 210), (5, 210)]):
+            for _ in range(3):
+                scanner.capture_loop()
+            scanner.win.after.assert_called_with(750, scanner.capture_loop)
+            target = advance.target_before_move
+            scanner.capture_loop()
+            self.motion.assert_called_with(round(0.25 * 235))
+            self.assertEqual(advance.target_before_move, target)
+            self.assertTrue(advance.feed_retried)
+            self.assertEqual(scanner.CurrentFrame, 1)
+            scanner.capture_loop()
+            self.assertEqual(scanner.CurrentFrame, 1)
+            scanner.capture_loop()
+        self.assertEqual(scanner.CurrentFrame, 2)
+        self.assertEqual(self.save_queue.qsize(), 2)
+        self.assertFalse(advance.feed_retried)
+
+    def test_stalled_search_retry_respects_remaining_steps_and_stops_if_still(self):
+        import numpy as np
+        scanner.ConfigData["R8AutoForward"] = True
+        advance = scanner.r8_advance
+        image = self.search_photo(0)
+        self.camera.capture_image.return_value = image
+        advance.moved_since_save = True
+        advance.search_steps = 3 * scanner.FrameStepsR8 - 5
+        advance.watch_feed(scanner.r8_motion_view(np.asarray(image)), 100)
+        with patch.object(scanner, 'r8_visual_measurement', return_value=(0, 210)), \
+                patch.object(scanner, 'stop_scan') as stop, patch.object(scanner.tk.messagebox, 'showwarning'):
+            for _ in range(4):
+                scanner.capture_loop()
+        self.motion.assert_called_once_with(5)
+        self.assertEqual(advance.search_steps, 3 * scanner.FrameStepsR8)
+        self.assertTrue(self.save_queue.empty())
+        stop.assert_called_once()
+
+    def test_unrecoverable_overshoot_stops_before_numbering_or_saving(self):
+        from PIL import Image
+        scanner.session_frames = 1
+        self.camera.capture_image.return_value = Image.new('RGB', (400, 300))
+        with patch.object(scanner, 'r8_visual_measurement', return_value=(-60, 210)), \
+                patch.object(scanner, 'stop_scan') as stop, patch.object(scanner.tk.messagebox, 'showwarning'):
+            scanner.capture_loop()
+            stop.assert_not_called()
+            self.motion.assert_not_called()
+            scanner.capture_loop()
+        stop.assert_called_once()
+        self.assertTrue(self.save_queue.empty())
+        self.motion.assert_not_called()
+        self.assertEqual(scanner.CurrentFrame, 0)
+
+
 if __name__ == '__main__':
     unittest.main()
